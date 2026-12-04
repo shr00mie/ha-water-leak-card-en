@@ -77,14 +77,14 @@ function wlWhen(value, now, zone) {
   if (!value || !Number.isFinite(date.getTime())) return '—';
   const time = new Intl.DateTimeFormat('en-US', {hour: '2-digit', minute: '2-digit', timeZone: zone}).format(date);
   const diff = wlDayNumber(now, zone) - wlDayNumber(date, zone);
-  if (diff === 0) return `oggi ${time}`;
-  if (diff === 1) return `ieri ${time}`;
+  if (diff === 0) return `Today ${time}`;
+  if (diff === 1) return `Yesterday ${time}`;
   if (diff >= 2 && diff <= 6) return `${new Intl.DateTimeFormat('en-US', {weekday: 'short', timeZone: zone}).format(date)} ${time}`;
   return `${new Intl.DateTimeFormat('en-US', {day: 'numeric', month: 'short', timeZone: zone}).format(date)} ${time}`;
 }
 function wlDuration(ms) {
   const m = Math.max(0, Math.floor(ms / 60000));
-  if (m < 1) return 'meno di 1 min';
+  if (m < 1) return 'less than 1 min';
   if (m < 60) return `${m} min`;
   const h = Math.floor(m / 60);
   if (h < 6) { const r = m % 60; return r ? `${h} h ${r} min` : `${h} h`; }
@@ -341,15 +341,15 @@ class WaterLeakCard extends HTMLElement {
   }
   _history(rows) {
     if (!this._config.show_history || !rows.length) return '';
-    const heading = '<div class="wl-detail-heading">Segnalazioni recenti</div>';
-    if (this._hist.state === 'loading') return `${heading}<div class="wl-empty">Caricamento…</div>`;
+    const heading = '<div class="wl-detail-heading">Recent reports</div>';
+    if (this._hist.state === 'loading') return `${heading}<div class="wl-empty">Loading…</div>`;
     if (this._hist.state !== 'ready') return '';
     const names = Object.fromEntries(rows.map(r => [r.entity, r.name]));
     const now = new Date(), zone = this._zone();
     const events = this._hist.events.filter(e => names[e.entity]);
     const list = events.map((e, i) => {
       const live = e.end === null;
-      const tag = live ? 'in corso' : wlDuration(e.end - e.start);
+      const tag = live ? 'in progress' : wlDuration(e.end - e.start);
       return `<div class="wl-ev ${live ? 'wl-wet' : 'wl-na'}" ${i ? '' : 'style="border-top:0"'}><div><strong>${wlEscape(names[e.entity])}</strong>
         <span class="d">${wlEscape(wlWhen(e.start, now, zone))}</span></div><span class="wl-tag">${wlEscape(tag)}</span></div>`;
     }).join('');
@@ -359,9 +359,9 @@ class WaterLeakCard extends HTMLElement {
   _popup(rows) {
     const sensors = rows.length ? rows.map(r => `<div class="wl-detailbox ${WL_CLASS[r.status]}">
       <div class="wl-dhead"><span class="wl-row-orb" style="width:32px;height:32px">${wlSensorIcon(r.entity, r.status !== 'na' || !!this._hass?.states?.[r.entity])}</span><strong>${wlEscape(r.name)}</strong><span class="wl-tag">${WL_LABEL[r.status]}</span></div>
-      <div class="wl-mrow"><span>Stato</span><strong>${wlEscape(r.age ? `${WL_SHORT[r.status]} da ${r.age}` : WL_SHORT[r.status])}</strong></div>
+      <div class="wl-mrow"><span>Status</span><strong>${wlEscape(r.age ? `${WL_SHORT[r.status]} for ${r.age}` : WL_SHORT[r.status])}</strong></div>
       <div class="wl-mrow"><span>Last update</span><strong>${wlEscape(r.when)}</strong></div>
-      <div class="wl-mrow"><span>Entità</span><strong>${wlEscape(r.entity)}</strong></div></div>`).join('')
+      <div class="wl-mrow"><span>Entity</span><strong>${wlEscape(r.entity)}</strong></div></div>`).join('')
       : '<div class="wl-empty">No sensors configured.</div>';
     return `<div class="wl-backdrop ${this._isDark() ? 'wl-dark' : 'wl-light'}" data-backdrop="1"><div class="wl-dialog" role="dialog" aria-modal="true" aria-labelledby="wl-mt">
       <div class="wl-mhead"><h2 class="wl-mtitle" id="wl-mt">Sensor details</h2><button type="button" class="wl-close" data-close="1" data-focus="close" aria-label="Close">${wlIcon('close')}</button></div>
@@ -406,7 +406,7 @@ class WaterLeakCard extends HTMLElement {
     const wet = rows.filter(r => r.status === 'wet'), na = rows.filter(r => r.status === 'na'), dry = rows.filter(r => r.status === 'dry');
     const loading = !this._hass && rows.length > 0;
     let cls, icon, big, sub;
-    if (loading) { cls = 'wl-na'; icon = 'water-off'; big = 'Caricamento…'; sub = '\u00a0'; }
+    if (loading) { cls = 'wl-na'; icon = 'water-off'; big = 'Loading…'; sub = '\u00a0'; }
     else if (!rows.length) { cls = 'wl-na'; icon = 'cancel'; big = 'No sensors'; sub = 'Select sensors in the card editor'; }
     else if (wet.length) { cls = 'wl-wet'; icon = 'alert'; big = 'Leak detected'; sub = `${wet.map(r => r.name).join(', ')} · ${wet[0].when}`; }
     else if (na.length) { cls = 'wl-warn'; icon = 'cancel'; big = 'Check incomplete'; sub = `${dry.length} of ${rows.length} dry · ${na.length} unavailable`; }
@@ -553,7 +553,7 @@ class WaterLeakCardEditor extends HTMLElement {
     return '<div class="wl-heading">Edera appearance</div><div class="wl-desc">Customize label, title, and theme while keeping the Edera Light/Dark look.</div>' +
       this._check('show_eyebrow', 'Show upper label') + this._text('eyebrow', 'Label text', 60, c.show_eyebrow) +
       this._check('show_title', 'Show title') + this._text('title', 'Title text', 60, c.show_title) +
-      this._select('theme_mode', 'Tema', [['auto', 'Automatic (Home Assistant)'], ['light', 'Light Edera'], ['dark', 'Dark Edera']]) +
+      this._select('theme_mode', 'Theme', [['auto', 'Automatic (Home Assistant)'], ['light', 'Light Edera'], ['dark', 'Dark Edera']]) +
       this._check('show_last_update', 'Show last update on sensors') +
       this._check('show_details', 'Show the Details and status button') +
       this._check('show_history', 'Show recent reports in the popup') +
