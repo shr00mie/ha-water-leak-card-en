@@ -20,7 +20,8 @@ function wlEntityId(value) {
   const id = wlText(value, 160);
   return /^binary_sensor\.[a-z0-9_]+$/.test(id) ? id : '';
 }
-// Accepts both "binary_sensor.x" strings and {entity, name} objects; drops invalid and duplicate entries.
+const WL_ROLES = new Set(['moisture', 'connectivity', 'battery', 'problem']);
+// Accepts both "binary_sensor.x" strings and {entity, name, role} objects; drops invalid and duplicate entries.
 function wlEntities(raw) {
   const out = [], seen = new Set();
   for (const item of Array.isArray(raw) ? raw : []) {
@@ -28,7 +29,8 @@ function wlEntities(raw) {
     const id = wlEntityId(isObject ? item.entity : item);
     if (!id || seen.has(id)) continue;
     seen.add(id);
-    out.push({entity: id, name: wlText(isObject ? item.name : '', 60)});
+    const role = isObject && WL_ROLES.has(item.role) ? item.role : '';
+    out.push({entity: id, name: wlText(isObject ? item.name : '', 60), role});
   }
   return out;
 }
@@ -56,15 +58,44 @@ function wlSensorIcon(entityId, hasState) {
     : wlIcon('water-off');
 }
 function wlIcon(name) { return `<ha-icon icon="mdi:${name}" aria-hidden="true"></ha-icon>`; }
-// Only "on" is a leak and only "off" is dry: unavailable, unknown or a missing entity is never treated as safe.
-function wlStatus(entity) {
-  if (!entity) return 'na';
-  if (entity.state === 'on') return 'wet';
-  if (entity.state === 'off') return 'dry';
-  return 'na';
+// Role drives polarity and labels. Connectivity is inverted vs moisture: on = linked/OK.
+function wlRole(item, entity) {
+  if (item?.role && WL_ROLES.has(item.role)) return item.role;
+  const dc = entity?.attributes?.device_class;
+  if (dc === 'connectivity') return 'connectivity';
+  if (dc === 'battery') return 'battery';
+  if (dc === 'moisture' || dc === 'problem' || dc === 'safety') return dc === 'moisture' ? 'moisture' : 'problem';
+  return 'moisture';
 }
-const WL_LABEL = Object.freeze({dry: 'Dry', wet: 'Leak detected', na: 'Unavailable'});
-const WL_SHORT = Object.freeze({dry: 'Dry', wet: 'Leak', na: 'Unavailable'});
+// "wet" = alert/bad, "dry" = ok/good. Unavailable/unknown is never treated as safe.
+function wlStatus(entity, role) {
+  if (!entity) return 'na';
+  if (entity.state !== 'on' && entity.state !== 'off') return 'na';
+  const on = entity.state === 'on';
+  if (role === 'connectivity') return on ? 'dry' : 'wet';
+  return on ? 'wet' : 'dry';
+}
+function wlLabels(role, status) {
+  if (status === 'na') return {short: 'Unavailable', full: 'Unavailable'};
+  if (role === 'connectivity') {
+    return status === 'dry'
+      ? {short: 'Linked', full: 'Connected'}
+      : {short: 'Down', full: 'Disconnected'};
+  }
+  if (role === 'battery') {
+    return status === 'wet'
+      ? {short: 'Low', full: 'Low battery'}
+      : {short: 'OK', full: 'Battery normal'};
+  }
+  if (role === 'problem') {
+    return status === 'wet'
+      ? {short: 'Alert', full: 'Alert'}
+      : {short: 'Clear', full: 'Clear'};
+  }
+  return status === 'wet'
+    ? {short: 'Leak', full: 'Leak detected'}
+    : {short: 'Dry', full: 'Dry'};
+}
 const WL_CLASS = Object.freeze({dry: 'wl-ok', wet: 'wl-wet', na: 'wl-na'});
 const WL_ICON = Object.freeze({dry: 'water', wet: 'alert', na: 'cancel'});
 function wlDayNumber(date, zone) {
@@ -97,16 +128,17 @@ function wlStamp(point) {
   if (typeof v === 'string') { const t = Date.parse(v); return Number.isFinite(t) ? t : null; }
   return null;
 }
-// Leak events: from a state "on" until the next state that is not "on".
-function wlEvents(history, ids) {
+// Alert events use role polarity (connectivity alerts on "off"; others on "on").
+function wlEvents(history, ids, roles = {}) {
   const events = [];
   for (const id of ids) {
     const points = Array.isArray(history?.[id]) ? history[id] : [];
+    const alertOn = (roles[id] || 'moisture') === 'connectivity' ? 'off' : 'on';
     let start = null;
     for (const point of points) {
       const state = point?.s ?? point?.state, t = wlStamp(point);
       if (t === null) continue;
-      if (state === 'on') { if (start === null) start = t; }
+      if (state === alertOn) { if (start === null) start = t; }
       else if (start !== null) { events.push({entity: id, start, end: t}); start = null; }
     }
     if (start !== null) events.push({entity: id, start, end: null});
@@ -261,13 +293,18 @@ class WaterLeakCard extends HTMLElement {
     const zone = this._zone();
     return this._config.entities.map(item => {
       const entity = this._hass?.states?.[item.entity];
-      const status = wlStatus(entity);
+      const role = wlRole(item, entity);
+      const status = wlStatus(entity, role);
+      const labels = wlLabels(role, status);
       const since = entity?.last_changed ? new Date(entity.last_changed) : null;
       const valid = since && Number.isFinite(since.getTime());
       return {
         entity: item.entity,
         name: item.name || wlText(entity?.attributes?.friendly_name, 60) || item.entity,
+        role,
         status,
+        short: labels.short,
+        full: labels.full,
         when: valid ? wlWhen(since, now, zone) : '—',
         age: valid ? wlDuration(now.getTime() - since.getTime()) : ''
       };
@@ -297,6 +334,10 @@ class WaterLeakCard extends HTMLElement {
     }
     const token = ++this._histToken;
     this._hist = {state: 'loading', events: []};
+    const roles = Object.fromEntries(this._config.entities.map(item => {
+      const entity = this._hass?.states?.[item.entity];
+      return [item.entity, wlRole(item, entity)];
+    }));
     const end = new Date(), start = new Date(end.getTime() - WL_HISTORY_DAYS * 86400000);
     try {
       const result = await this._hass.callWS({
@@ -305,7 +346,7 @@ class WaterLeakCard extends HTMLElement {
         include_start_time_state: true, significant_changes_only: false, minimal_response: true, no_attributes: true
       });
       if (token !== this._histToken) return;
-      this._hist = {state: 'ready', events: wlEvents(result, ids)};
+      this._hist = {state: 'ready', events: wlEvents(result, ids, roles)};
     } catch {
       if (token !== this._histToken) return;
       this._hist = {state: 'error', events: []};
@@ -353,13 +394,13 @@ class WaterLeakCard extends HTMLElement {
       return `<div class="wl-ev ${live ? 'wl-wet' : 'wl-na'}" ${i ? '' : 'style="border-top:0"'}><div><strong>${wlEscape(names[e.entity])}</strong>
         <span class="d">${wlEscape(wlWhen(e.start, now, zone))}</span></div><span class="wl-tag">${wlEscape(tag)}</span></div>`;
     }).join('');
-    return `${heading}<div class="wl-metric" style="margin-top:0"><span>Leaks in the last ${WL_HISTORY_DAYS} days</span><strong>${events.length}</strong></div>
+    return `${heading}<div class="wl-metric" style="margin-top:0"><span>Alerts in the last ${WL_HISTORY_DAYS} days</span><strong>${events.length}</strong></div>
       ${events.length ? `<div class="wl-detailbox" style="margin-top:8px">${list}</div>` : ''}`;
   }
   _popup(rows) {
     const sensors = rows.length ? rows.map(r => `<div class="wl-detailbox ${WL_CLASS[r.status]}">
-      <div class="wl-dhead"><span class="wl-row-orb" style="width:32px;height:32px">${wlSensorIcon(r.entity, r.status !== 'na' || !!this._hass?.states?.[r.entity])}</span><strong>${wlEscape(r.name)}</strong><span class="wl-tag">${WL_LABEL[r.status]}</span></div>
-      <div class="wl-mrow"><span>Status</span><strong>${wlEscape(r.age ? `${WL_SHORT[r.status]} for ${r.age}` : WL_SHORT[r.status])}</strong></div>
+      <div class="wl-dhead"><span class="wl-row-orb" style="width:32px;height:32px">${wlSensorIcon(r.entity, r.status !== 'na' || !!this._hass?.states?.[r.entity])}</span><strong>${wlEscape(r.name)}</strong><span class="wl-tag">${wlEscape(r.full)}</span></div>
+      <div class="wl-mrow"><span>Status</span><strong>${wlEscape(r.age ? `${r.short} for ${r.age}` : r.short)}</strong></div>
       <div class="wl-mrow"><span>Last update</span><strong>${wlEscape(r.when)}</strong></div>
       <div class="wl-mrow"><span>Entity</span><strong>${wlEscape(r.entity)}</strong></div></div>`).join('')
       : '<div class="wl-empty">No sensors configured.</div>';
@@ -408,14 +449,19 @@ class WaterLeakCard extends HTMLElement {
     let cls, icon, big, sub;
     if (loading) { cls = 'wl-na'; icon = 'water-off'; big = 'Loading…'; sub = '\u00a0'; }
     else if (!rows.length) { cls = 'wl-na'; icon = 'cancel'; big = 'No sensors'; sub = 'Select sensors in the card editor'; }
-    else if (wet.length) { cls = 'wl-wet'; icon = 'alert'; big = 'Leak detected'; sub = `${wet.map(r => r.name).join(', ')} · ${wet[0].when}`; }
-    else if (na.length) { cls = 'wl-warn'; icon = 'cancel'; big = 'Check incomplete'; sub = `${dry.length} of ${rows.length} dry · ${na.length} unavailable`; }
-    else { cls = 'wl-ok'; icon = 'water'; big = 'No leaks'; sub = 'All dry'; }
+    else if (wet.length) {
+      cls = 'wl-wet'; icon = 'alert';
+      const leakish = wet.filter(r => r.role === 'moisture' || r.role === 'problem');
+      big = leakish.some(r => r.role === 'moisture') ? 'Leak detected' : 'Attention needed';
+      sub = `${wet.map(r => r.name).join(', ')} · ${wet[0].when}`;
+    }
+    else if (na.length) { cls = 'wl-warn'; icon = 'cancel'; big = 'Check incomplete'; sub = `${dry.length} of ${rows.length} OK · ${na.length} unavailable`; }
+    else { cls = 'wl-ok'; icon = 'water'; big = 'No leaks'; sub = 'All clear'; }
     const c = this._config;
     const showEyebrow = c.show_eyebrow && c.eyebrow, showTitle = c.show_title && c.title;
     const head = showEyebrow || showTitle ? `<div class="wl-head"><div>${showEyebrow ? `<div class="wl-eyebrow">${wlEscape(c.eyebrow)}</div>` : ''}${showTitle ? `<div class="wl-title">${wlEscape(c.title)}<b>.</b></div>` : ''}</div></div>` : '';
     const list = rows.map(r => `<div class="wl-row ${WL_CLASS[r.status]}"><span class="wl-row-orb">${wlSensorIcon(r.entity, r.status !== 'na' || !!this._hass?.states?.[r.entity])}</span>
-      <div class="wl-row-t"><div class="wl-row-nm">${wlEscape(r.name)}</div><div class="wl-row-st">${loading ? '&nbsp;' : WL_SHORT[r.status]}</div></div>
+      <div class="wl-row-t"><div class="wl-row-nm">${wlEscape(r.name)}</div><div class="wl-row-st">${loading ? '&nbsp;' : wlEscape(r.short)}</div></div>
       ${c.show_last_update ? `<div class="wl-row-r"><span class="lbl">Last update</span><strong>${loading ? '&nbsp;' : wlEscape(r.when)}</strong></div>` : ''}</div>`).join('');
     slot.innerHTML = `<div class="wl-container"><div class="wl-shell ${this._isDark() ? 'wl-dark' : 'wl-light'}">${head}
         <div class="wl-hero ${cls}"><span class="wl-ring">${wlIcon(icon)}</span><div><div class="wl-hero-t">${wlEscape(big)}</div><div class="wl-sub">${wlEscape(sub)}</div></div></div>
